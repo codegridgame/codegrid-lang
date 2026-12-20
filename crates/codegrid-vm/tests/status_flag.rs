@@ -103,18 +103,19 @@ fn read_last_byte_succeeds_exhaustion_preserves_value_direction_and_test_does_no
 }
 
 #[test]
-fn popadd_empty_carry_and_no_carry_and_nand_preservation() {
+fn popadd_empty_carry_and_no_carry_and_supported_operations_preserve_flag() {
     for (input, expected) in [(0, 0), (127, 0), (128, 1), (255, 1)] {
         let mut vm = machine(board(&["~>", ",", "(", ")", ";"]), vec![], vec![], &[input]);
         vm.run(20);
         assert_eq!(vm.snapshot().threads[0].status_flag, expected);
         assert_eq!(vm.snapshot().registers[0], input.wrapping_mul(2));
     }
-    for token in ["$&", "$!", "?=", "!", ".", "("] {
+    for token in ["$&", "?=", "!", ".", "("] {
         let mut vm = machine(board(&["~>", ")", token, ";"]), vec![], vec![], &[]);
         vm.run(20);
         assert_eq!(vm.snapshot().threads[0].status_flag, 1, "{token}");
     }
+    assert_eq!(P::from_token("$!"), None);
 }
 
 #[test]

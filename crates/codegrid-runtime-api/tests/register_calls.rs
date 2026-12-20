@@ -66,10 +66,10 @@ fn register_repeat_captures_count_once_but_rereads_the_fold_target() {
     assert_eq!(vm.snapshot().output, [3, 3]);
     assert_eq!(vm.snapshot().committed_steps, 7);
     // A later out-of-range target consumes one pass without a FoldResume.
-    let mut vm = machine(&folded("~> , $rxr . ;", &[(2, "$!")]), &[2]);
+    let mut vm = machine(&folded("~> , $rxr . ;", &[(2, "+")]), &[2]);
     assert_eq!(vm.run(20), RunOutcome::Halted);
-    assert_eq!(vm.snapshot().output, [253]);
-    assert_eq!(vm.snapshot().committed_steps, 6);
+    assert_eq!(vm.snapshot().output, [3]);
+    assert_eq!(vm.snapshot().committed_steps, 7);
 }
 
 #[test]

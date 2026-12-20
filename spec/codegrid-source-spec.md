@@ -208,7 +208,7 @@ This contract was reconstructed from the complete instruction and Attachment inv
 
 ## 11. Resolution record and implementation gate
 
-The 2026-10-08 NEG decision is implemented in the shared model/compiler, verified IR, static validation, editor metadata, and actual native/browser/Node/Wasmtime fixtures. See [implementation evidence](../docs/function-registers-and-neg.md).
+The 2026-10-08 NEG implementation record is historical; `$!` is not a valid Primary in the current contract. Function-private register implementation evidence and the superseded NEG record are in [the dated implementation document](../docs/function-registers-and-neg.md).
 
 The source-language decisions are resolved in the [source decision record](../docs/decisions.md#resolved-source-language-decisions), and the rules in §§1–8 are the normative Full acceptance contract. The implementation gate is covered by focused compiler and IR tests: `compiles_every_resolved_attachment_pair_for_each_encodable_primary`, `verifies_the_complete_full_primary_attachment_compatibility_matrix`, `rejects_invalid_attachment_placement_and_repeat_counts`, `rejects_dimensions_and_total_cells_above_the_portable_source_limit`, `rejects_board_dimensions_and_cell_counts_above_portable_full_bounds`, `size_between_rows_applies_to_the_complete_lexical_scope`, `implicit_main_accepts_qualified_folded_blocks_after_its_grid`, `accepts_named_end_aliases_for_custom_and_function_folded_blocks`, and `rejects_mismatched_custom_and_function_folded_block_end_aliases`. The latter cover explicit Custom Main, outer Function, and Custom Function Folded Blocks with matching local and qualified aliases, plus mismatches. These cases verify implementation coverage; they are not unresolved language decisions.
 

@@ -1,5 +1,5 @@
 use codegrid_ir::{Board, Cell, Program, ScopedProgram, VerifiedProgram, IR_FORMAT_VERSION};
-use codegrid_model::{AttachmentInstruction, ConditionPrefix, Direction, PrimaryInstruction, Slot};
+use codegrid_model::{Direction, InstructionStackItem, PrimaryInstruction, Slot};
 use codegrid_vm::{RunOutcome, Vm, VmConfig, VmEvent, VmStatus};
 use std::{collections::BTreeMap, num::NonZeroU64};
 
@@ -36,56 +36,32 @@ fn machine(main: Board, functions: Vec<Board>, input: &[u8]) -> Vm {
 }
 
 #[test]
-fn neg_all_bytes_bitwise_complement_and_double_negation_use_selected_register() {
-    for value in 0..=255u8 {
-        let main = board(&["~>", "}", ",", "$!", ".", "$!", ".", ";"]);
-        let mut stepped = machine(main.clone(), vec![], &[value]);
-        let mut bounded = machine(main, vec![], &[value]);
-        while stepped.status() == VmStatus::Running {
-            stepped.step();
-        }
-        assert_eq!(bounded.run(20), RunOutcome::Halted);
-        assert_eq!(stepped.snapshot(), bounded.snapshot());
-        let state = bounded.snapshot();
-        assert_eq!(state.output, [!value, value]);
-        assert_eq!(state.registers[0], 0);
-        assert_eq!(state.registers[1], value);
-        assert_eq!(state.threads[0].register_pointer, 1);
-    }
-}
-
-#[test]
-fn neg_repeat_rechecks_conditions_and_counts_each_execution() {
-    for (prefix, count, value, expected) in [
-        (None, 2, 37, 37),
-        (None, 3, 37, 218),
-        (Some(ConditionPrefix::One), 3, 1, 254),
-    ] {
-        let mut main = board(&["~>", ",", "$!", ".", ";"]);
-        main.cells[2].prefix = prefix;
-        main.cells[2].attachment = Some(AttachmentInstruction::Repeat(count));
-        let mut vm = machine(main, vec![], &[value]);
-        assert_eq!(vm.run(20), RunOutcome::Halted);
-        assert_eq!(vm.snapshot().output, [expected]);
-    }
-}
-
-#[test]
-fn neg_code_round_trip_and_stack_subtraction() {
-    let mut vm = machine(
-        board(&["~>", ",", "(", ",", "$!", ")", ".", ",", "&", "%", ".", ";"]),
-        vec![],
-        &[10, 3, 69],
-    );
+fn supported_instruction_codes_round_trip_and_stack_addition_wraps() {
+    let mut vm = machine(board(&["~>", ",", "&", "%", ".", ";"]), vec![], &[33]);
     assert_eq!(vm.run(30), RunOutcome::Halted);
-    assert_eq!(vm.snapshot().output, [6, 69]);
-    let mut wrapping = machine(
-        board(&["~>", ",", "(", ",", "$!", ")", ".", ";"]),
+    assert_eq!(vm.snapshot().output, [33]);
+
+    let mut addition = machine(
+        board(&["~>", ",", "(", ",", ")", ".", ";"]),
         vec![],
-        &[3, 10],
+        &[10, 3],
+    );
+    assert_eq!(addition.run(20), RunOutcome::Halted);
+    assert_eq!(addition.snapshot().output, [13]);
+
+    let mut wrapping = machine(
+        board(&["~>", ",", "(", ",", ")", ".", ";"]),
+        vec![],
+        &[255, 1],
     );
     assert_eq!(wrapping.run(20), RunOutcome::Halted);
-    assert_eq!(wrapping.snapshot().output, [248]);
+    assert_eq!(wrapping.snapshot().output, [0]);
+}
+
+#[test]
+fn removed_neg_primary_and_instruction_code_are_rejected() {
+    assert_eq!(PrimaryInstruction::from_token("$!"), None);
+    assert_eq!(InstructionStackItem::from_code(69), None);
 }
 
 #[test]
@@ -99,7 +75,7 @@ fn nested_functions_copy_all_registers_restore_pointer_and_share_thread_stack() 
         board(&tokens),
         vec![
             board(&["~>", "+", "[1", ".", "(", "}", "!", "]"]),
-            board(&["~>", "$!", ".", "]"]),
+            board(&["~>", "!", ".", "]"]),
         ],
         &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     );
@@ -114,7 +90,7 @@ fn nested_functions_copy_all_registers_restore_pointer_and_share_thread_stack() 
     assert_eq!(entered.threads[0].register_pointer, 9);
     assert_eq!(vm.run(40), RunOutcome::Halted);
     let state = vm.snapshot();
-    assert_eq!(state.output, [244, 11, 10, 21]);
+    assert_eq!(state.output, [0, 11, 10, 21]);
     // CLEAR in F0 preserves its pushed byte, which Main later adds to R9.
     assert_eq!(state.registers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 21]);
     assert_eq!(state.threads[0].register_pointer, 9);
@@ -147,7 +123,7 @@ fn private_state_and_shared_output_conflict_roll_back_atomically() {
     ]);
     main.width = 7;
     main.height = 2;
-    let mut function = board(&["~>", "+", "$!", "]"]);
+    let mut function = board(&["~>", "+", "!", "]"]);
     function.cells[2] = Cell::instruction(PrimaryInstruction::Output, None);
     let mut vm = machine(main, vec![function], &[]);
     for _ in 0..4 {
@@ -181,7 +157,7 @@ fn self_tail_call_keeps_current_private_values_and_original_caller() {
 fn work_yield_restores_function_state_and_private_changes_have_thread_events() {
     let mut vm = machine(
         board(&["~>", ",", "[0", ".", ";"]),
-        vec![board(&["~>", "$!", "]"])],
+        vec![board(&["~>", "!", "]"])],
         &[5],
     );
     for _ in 0..4 {
@@ -190,7 +166,7 @@ fn work_yield_restores_function_state_and_private_changes_have_thread_events() {
     let before = vm.snapshot();
     let result = vm.run_with_work_limit(10, NonZeroU64::new(1).unwrap());
     assert!(result.is_err());
-    assert_eq!(vm.snapshot().threads[0].private_registers.unwrap()[0], 250);
+    assert_eq!(vm.snapshot().threads[0].private_registers.unwrap()[0], 0);
     let current = vm.snapshot();
     assert_eq!(vm.step().status, VmStatus::Running);
     assert_eq!(vm.snapshot().registers, before.registers);
@@ -198,7 +174,7 @@ fn work_yield_restores_function_state_and_private_changes_have_thread_events() {
     assert_eq!(vm.run(10), RunOutcome::Halted);
     let mut events = machine(
         board(&["~>", ",", "[0", ".", ";"]),
-        vec![board(&["~>", "$!", "]"])],
+        vec![board(&["~>", "!", "]"])],
         &[5],
     );
     let result = events.run_with_work_limit_detailed(20, NonZeroU64::new(100).unwrap());

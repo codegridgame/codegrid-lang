@@ -10,7 +10,7 @@
 **Source contract:** [CodeGrid Source Language Specification](codegrid-source-spec.md)  
 **Executable input:** verifier-produced Full IR only
 
-**Implemented (2026-10-08):** Function-private register banks and NEG are covered by direct VM tests and 81 complete native/browser/Node/Wasmtime fixtures. See [implementation evidence](../docs/function-registers-and-neg.md).
+**Implemented (2026-10-08):** Function-private register banks and the then-current NEG behavior were covered by direct VM tests and 81 complete native/browser/Node/Wasmtime fixtures. NEG was removed by the 2026-11-25 decision. See the dated [implementation record](../docs/function-registers-and-neg.md).
 
 This specification covers deterministic execution of a verified Full CodeGrid program: state transitions, concurrent effects, instructions, calls, Folded Blocks, Custom invocations, mutable code, diagnostics, events, metrics, and seeded randomness. Source parsing, host JSON schemas, UI behavior, game scoring, levels, and deployment policy are outside this document.
 
