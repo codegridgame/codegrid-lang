@@ -24,6 +24,14 @@ impl Memory {
         }
     }
 
+    pub(crate) fn reset_from_cells(&mut self, cells: &BTreeMap<MemoryAddress, u8>) {
+        self.cells
+            .retain(|address, _| cells.get(address).is_some_and(|value| *value != 0));
+        for (address, value) in cells.iter().filter(|(_, value)| **value != 0) {
+            self.cells.insert(address.clone(), *value);
+        }
+    }
+
     pub fn read(&self, address: &MemoryAddress) -> u8 {
         self.cells.get(address).copied().unwrap_or(0)
     }

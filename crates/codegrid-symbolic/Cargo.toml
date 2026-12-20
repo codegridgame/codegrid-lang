@@ -1,0 +1,18 @@
+[package]
+name = "codegrid-symbolic"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+codegrid-ir = { path = "../codegrid-ir" }
+codegrid-model = { path = "../codegrid-model" }
+codegrid-vm = { path = "../codegrid-vm" }
+
+[dev-dependencies]
+codegrid-compiler = { path = "../codegrid-compiler" }
+
+[lints]
+workspace = true

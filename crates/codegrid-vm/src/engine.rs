@@ -60,6 +60,15 @@ pub struct ConditionObservation {
     pub matched: bool,
 }
 
+/// One committed change to a runtime Primary instruction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RuntimeCodeChange {
+    pub scope: ExecutionScope,
+    pub cell: StaticCellId,
+    pub old: Option<PrimaryInstruction>,
+    pub new: Option<PrimaryInstruction>,
+}
+
 /// A host-neutral event emitted by a successfully committed transition.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VmEvent {
@@ -569,6 +578,8 @@ impl CustomStackSamples {
 
 #[derive(Default)]
 struct StepDraft {
+    collect_observations: bool,
+    collect_code_changes: bool,
     effects: SharedEffectBatch,
     events: CellVisitLog,
     committed_events: Vec<VmEvent>,
@@ -651,13 +662,45 @@ impl Vm {
         &mut self,
         work_budget: &mut ExecutionWorkBudget,
     ) -> Result<StepResult, WorkLimitExceeded> {
-        self.step_with_budget_and_footprint(work_budget)
+        self.step_with_budget_and_footprint(work_budget, true, false, false, true)
             .map(|(result, _)| result)
+    }
+
+    pub(crate) fn step_with_code_changes_and_work_limit(
+        &mut self,
+        maximum_work_units: NonZeroU64,
+    ) -> Result<(VmStatus, Vec<RuntimeCodeChange>), WorkLimitExceeded> {
+        let mut work_budget = ExecutionWorkBudget::limited(maximum_work_units);
+        let (result, _) =
+            self.step_with_budget_and_footprint(&mut work_budget, false, true, false, false)?;
+        let code_changes = result
+            .events
+            .into_iter()
+            .filter_map(|event| match event {
+                VmEvent::CodeChanged {
+                    scope,
+                    cell,
+                    old,
+                    new,
+                } => Some(RuntimeCodeChange {
+                    scope,
+                    cell,
+                    old,
+                    new,
+                }),
+                _ => None,
+            })
+            .collect();
+        Ok((result.status, code_changes))
     }
 
     fn step_with_budget_and_footprint(
         &mut self,
         work_budget: &mut ExecutionWorkBudget,
+        collect_observations: bool,
+        collect_code_changes: bool,
+        collect_footprint: bool,
+        collect_output_delta: bool,
     ) -> Result<(StepResult, StepFootprint), WorkLimitExceeded> {
         if self.status != VmStatus::Running {
             return Ok((
@@ -707,6 +750,8 @@ impl Vm {
         let verified_program = self.verified_program.clone();
         let mut staged_threads = self.threads.clone();
         let mut draft = StepDraft {
+            collect_observations,
+            collect_code_changes,
             fault: initial_stack_fault,
             ..StepDraft::default()
         };
@@ -817,7 +862,11 @@ impl Vm {
             }
         }
 
-        let footprint = attempted_metrics.step_footprint();
+        let footprint = if collect_footprint {
+            attempted_metrics.step_footprint()
+        } else {
+            StepFootprint::default()
+        };
 
         if draft.fault.is_some() {
             self.metrics.merge_step_attempt(attempted_metrics);
@@ -888,24 +937,36 @@ impl Vm {
             &mut self.runtime_program,
             &draft.effects,
         );
-        let mut events = std::mem::take(&mut draft.events).into_events();
-        events.sort_by_key(cell_visit_order);
-        draft
-            .committed_events
-            .sort_by_key(committed_state_event_order);
-        events.append(&mut draft.committed_events);
-        events.extend(committed_state_events(
-            ExecutionScope::Outer,
-            &registers,
-            &self.registers,
-            &memory,
-            &self.memory,
-            &runtime_start,
-            &self.runtime_program,
-            &self.threads,
-            &staged_threads,
-            &draft.effects,
-        ));
+        let mut events = Vec::new();
+        if collect_observations {
+            events = std::mem::take(&mut draft.events).into_events();
+            events.sort_by_key(cell_visit_order);
+            draft
+                .committed_events
+                .sort_by_key(committed_state_event_order);
+            events.append(&mut draft.committed_events);
+            events.extend(committed_state_events(
+                ExecutionScope::Outer,
+                &registers,
+                &self.registers,
+                &memory,
+                &self.memory,
+                &runtime_start,
+                &self.runtime_program,
+                &self.threads,
+                &staged_threads,
+                &draft.effects,
+            ));
+        } else if collect_code_changes {
+            events = std::mem::take(&mut draft.committed_events);
+            events.sort_by_key(committed_state_event_order);
+            events.extend(committed_code_change_events(
+                ExecutionScope::Outer,
+                &runtime_start,
+                &self.runtime_program,
+                &draft.effects,
+            ));
+        }
         self.threads = staged_threads;
         let committed = attempted_metrics.commit_step().is_ok();
         self.metrics.merge_step_attempt(attempted_metrics);
@@ -926,13 +987,17 @@ impl Vm {
                 committed_steps: self.metrics.committed_steps(),
                 metrics: self.metrics.summary(),
                 events: if committed { events } else { Vec::new() },
-                conditions: if committed {
+                conditions: if committed && collect_observations {
                     draft.conditions
                 } else {
                     Vec::new()
                 },
                 status: self.status,
-                newly_emitted_output: self.output[output_start..].to_vec(),
+                newly_emitted_output: if collect_output_delta {
+                    self.output[output_start..].to_vec()
+                } else {
+                    Vec::new()
+                },
                 errors: Vec::new(),
                 fault: self.terminal_fault,
             },
@@ -945,7 +1010,8 @@ impl Vm {
         work_budget: &mut ExecutionWorkBudget,
     ) -> Result<PreparedStep<'_>, WorkLimitExceeded> {
         let before = VmCheckpoint::capture(self);
-        let (result, footprint) = self.step_with_budget_and_footprint(work_budget)?;
+        let (result, footprint) =
+            self.step_with_budget_and_footprint(work_budget, true, false, true, true)?;
         let report = StepReport {
             footprint,
             work_units: work_budget.consumed,
@@ -1079,7 +1145,9 @@ fn record_cell_visit(
     scope: ExecutionScope,
 ) {
     metrics.record_cell(cell);
-    draft.events.push(scope, thread.id, cell);
+    if draft.collect_observations {
+        draft.events.push(scope, thread.id, cell);
+    }
 }
 
 fn committed_state_events(
@@ -1135,23 +1203,12 @@ fn committed_state_events(
         }
     }
 
-    let code_cells = effects
-        .code_writes
-        .iter()
-        .map(|write| write.cell)
-        .collect::<BTreeSet<_>>();
-    for cell in code_cells {
-        let old = runtime_static_primary(before_runtime, cell).flatten();
-        let new = runtime_static_primary(runtime, cell).flatten();
-        if old != new {
-            events.push(VmEvent::CodeChanged {
-                scope,
-                cell,
-                old,
-                new,
-            });
-        }
-    }
+    events.extend(committed_code_change_events(
+        scope,
+        before_runtime,
+        runtime,
+        effects,
+    ));
 
     for (before, after) in before_threads.iter().zip(threads) {
         let before = ThreadSnapshot::from(before);
@@ -1166,6 +1223,31 @@ fn committed_state_events(
     }
 
     events
+}
+
+fn committed_code_change_events(
+    scope: ExecutionScope,
+    before_runtime: &ScopedProgram,
+    runtime: &ScopedProgram,
+    effects: &SharedEffectBatch,
+) -> Vec<VmEvent> {
+    effects
+        .code_writes
+        .iter()
+        .map(|write| write.cell)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|cell| {
+            let old = runtime_static_primary(before_runtime, cell).flatten();
+            let new = runtime_static_primary(runtime, cell).flatten();
+            (old != new).then_some(VmEvent::CodeChanged {
+                scope,
+                cell,
+                old,
+                new,
+            })
+        })
+        .collect()
 }
 
 fn cell_visit_order(event: &VmEvent) -> (u64, u8, u64, u64) {

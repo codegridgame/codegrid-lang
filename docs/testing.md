@@ -17,6 +17,7 @@ Test each behavior at the layer that owns it, then verify the public host bounda
 - Exercise same-transition concurrency, transition-start reads, deterministic conflict detection, errors competing with HALT, atomic commit/rollback, caller-stack transactions, and fresh Custom isolation.
 - Verify tail recursion reuses the required frame, Folded Block re-entry/resume rules, deterministic thread/invocation seed derivation, complete snapshots, candidate `StepFootprint` observations, and committed-step behavior on failed work.
 - Compare bounded `run` with repeated `step` and rerun identical inputs/seeds to prove deterministic results.
+- Verify batch execution against fresh single-case VMs, including per-case reset of runtime code, PRNG, input/output, registers, stacks, memory, and counters. Cover resumable slices, per-case and cumulative step limits, per-transition work limits, output-count stop thresholds, full output sequences, and runtime code-change summaries.
 
 ## Local hosts
 

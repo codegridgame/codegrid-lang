@@ -28,6 +28,7 @@ codegrid/
     codegrid-ir/                 Versioned executable representation and verifier
     codegrid-compiler/           Source validation and lowering to verified IR
     codegrid-vm/                 Deterministic transition engine and snapshots
+    codegrid-symbolic/           Solver-neutral expressions over concrete VM paths
     codegrid-cli/                Native check/run commands and host I/O
     codegrid-lsp/                Static editor-language services
     codegrid-runtime-api/         Versioned host requests and instance lifecycle
@@ -54,6 +55,9 @@ graph TD
   compiler --> model
   vm[codegrid-vm] --> ir
   vm --> model
+  symbolic[codegrid-symbolic] --> vm
+  symbolic --> ir
+  symbolic --> model
   cli[codegrid-cli] --> compiler
   cli --> ir
   cli --> model
@@ -75,6 +79,7 @@ Required constraints:
 - `codegrid-model` depends on no higher layer.
 - `codegrid-syntax` depends only on model; `codegrid-hir` may depend on model and syntax; `codegrid-ir` depends only on model.
 - Compiler depends on HIR, IR, model, and syntax. VM depends only on verified IR and model.
+- `codegrid-symbolic` depends on the VM, verified IR, and model; it runs concrete VM transitions and records solver-neutral expressions. Solver adapters stay outside this crate.
 - CLI composes compiler and VM directly at the process boundary. It may use syntax/model/IR types for diagnostics and result conversion, but it does not define language rules.
 - LSP uses compiler and syntax APIs, never the VM. Runtime API composes compiler and VM for later host adapters.
 - Browser and server adapters depend on Runtime API and contain only host ABI conversion and lifecycle glue.
@@ -96,6 +101,8 @@ UTF-8 source
 ```
 
 The source specification owns Full source acceptance. The model crate is the canonical Full instruction and attachment inventory. The compiler is the only source acceptance and IR construction path. The VM accepts only verified IR and receives explicit input, seed, limits, and initial state as data. It returns results without performing host I/O.
+
+The VM also exposes a host-neutral batch runner for independent input cases over one already verified program. Each case resets all mutable runtime state, and the caller advances execution in bounded slices under per-case step, per-transition work, optional total committed-step, and optional output-count limits. Batch results contain complete output and neutral runtime code-change summaries without collecting full per-transition event traces. Existing `Vm::step`, `run`, and prepared-step APIs retain their observation and transition behavior.
 
 The semantic crates do not read paths, environment variables, networks, clocks, host randomness, or process state. They do not depend on CLI, LSP transport, editors, browsers, JavaScript bindings, operating-system I/O, game rules, `wasm-bindgen`, WASI, or a particular WASM runtime. Source spans remain UTF-8 byte offsets in core code; adapters convert them explicitly to editor position units.
 

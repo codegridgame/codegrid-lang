@@ -3,6 +3,7 @@
 //! This crate accepts only verified IR and explicit runtime data. It contains
 //! no file, process, clock, random-device, browser, or game-host access.
 
+mod batch;
 mod config;
 mod effects;
 mod engine;
@@ -14,11 +15,17 @@ mod random;
 mod state;
 mod thread;
 
+#[cfg(test)]
+mod batch_reset_tests;
+
+pub use batch::{
+    VmBatch, VmBatchAdvance, VmBatchCaseResult, VmBatchError, VmBatchMetrics, VmBatchStopReason,
+};
 pub use codegrid_ir::{TailCallSite, VerifiedProgram};
 pub use config::VmConfig;
 pub use engine::{
-    ConditionObservation, PreparedStep, RunOutcome, RunResult, StepReport, StepResult, VmEvent,
-    WorkLimitExceeded,
+    ConditionObservation, PreparedStep, RunOutcome, RunResult, RuntimeCodeChange, StepReport,
+    StepResult, VmEvent, WorkLimitExceeded,
 };
 pub use error::{ExecutionScope, RuntimeError, RuntimeErrorKind};
 pub use memory::{effective_address, Memory, MemoryAddress, Page};

@@ -84,6 +84,28 @@ impl ThreadState {
         }
     }
 
+    pub(super) fn reset_to_initial(
+        &mut self,
+        id: u64,
+        position: Coordinate,
+        direction: Direction,
+        rng_state: u64,
+    ) {
+        self.id = id;
+        self.board = BoardId::Main;
+        self.position = position;
+        self.direction = direction;
+        self.register_pointer = 0;
+        self.status_flag = 0;
+        self.private_registers = None;
+        self.page = BigInt::from(0u8);
+        self.data_stack.clear();
+        self.instruction_stack.clear();
+        self.call_stack.clear();
+        self.phase = ExecutionPhase::Normal;
+        self.rng = SplitMix64::new(rng_state);
+    }
+
     pub fn stack_depths(&self) -> Option<(u64, u64, u64)> {
         Some((
             u64::try_from(self.data_stack.len()).ok()?,

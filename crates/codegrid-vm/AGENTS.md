@@ -17,6 +17,9 @@ Execute verified Full CodeGrid IR with deterministic multi-thread semantics and 
 - `set_thread_execution_location` is a generic host/debug operation between transitions. It accepts only an existing normal thread and an in-bounds coordinate within its current board; it changes only position and direction and contains no game selection policy.
 - Keep this method at the low-level VM host boundary; do not expose it through Runtime API or WASM contracts.
 - Keep deterministic work units distinct from VM semantic errors and from actual engine fuel, wall-clock, or memory budgets.
+- `VmBatch` reuses one already verified program across independent cases. Every `begin_case` must restore immutable runtime code and reset registers, threads, thread PRNGs, all stacks, memory, input/output, status, errors, and counters before accepting the new input. It must not retain a prior case's state.
+- Batch execution is host-neutral and resumable through caller-selected `advance` slices. Enforce an outer-step ceiling per case, a deterministic thread-dispatch work ceiling per transition (including nested Custom dispatches), and an optional total committed-step ceiling. Hosts may also stop an individual case after a configured output count; check the threshold between committed transitions so the transition remains atomic. The caller owns which inputs to enumerate, cancellation (by dropping the batch), aggregation policy, and success/failure decisions.
+- Batch mode returns complete case output and committed runtime Primary code changes, including Custom scope, but does not collect generic per-step VM events, conditions, or footprints. Preserve the existing `Vm::new`, `step`, `run`, `prepare_step`, snapshot, and event behavior; do not route those APIs through reduced-observation batch semantics.
 
 ## Prohibited
 

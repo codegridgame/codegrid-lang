@@ -19,9 +19,9 @@ use crate::{
 };
 
 use super::{
-    commit_effects, committed_state_events, record_cell_visit, record_operation, runtime_board,
-    runtime_cell, stack_usage_with_growth, ExecutionMode, ExecutionWorkBudget, StackUsage,
-    StepDraft,
+    commit_effects, committed_code_change_events, committed_state_events, record_cell_visit,
+    record_operation, runtime_board, runtime_cell, stack_usage_with_growth, ExecutionMode,
+    ExecutionWorkBudget, StackUsage, StepDraft,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1251,7 +1251,11 @@ fn execute_custom(
         let runtime_before = runtime.clone();
         let threads_before = threads.clone();
         let caller_stack_before = caller.data_stack.clone();
-        let mut local_draft = StepDraft::default();
+        let mut local_draft = StepDraft {
+            collect_observations: outer_draft.collect_observations,
+            collect_code_changes: outer_draft.collect_code_changes,
+            ..StepDraft::default()
+        };
         let mode = ExecutionMode {
             code_grid: CodeGridId::Custom(custom_id),
             scope,
@@ -1356,19 +1360,30 @@ fn execute_custom(
             outer_draft.fault = Some(fault);
             return CustomOutcome::Failed;
         }
-        outer_draft.events.append(local_draft.events);
-        outer_draft.committed_events.extend(committed_state_events(
-            scope,
-            &registers_before,
-            &registers,
-            &memory_before,
-            &memory,
-            &runtime_before,
-            &runtime,
-            &threads_before,
-            &threads,
-            &local_draft.effects,
-        ));
+        if outer_draft.collect_observations {
+            outer_draft.events.append(local_draft.events);
+            outer_draft.committed_events.extend(committed_state_events(
+                scope,
+                &registers_before,
+                &registers,
+                &memory_before,
+                &memory,
+                &runtime_before,
+                &runtime,
+                &threads_before,
+                &threads,
+                &local_draft.effects,
+            ));
+        } else if outer_draft.collect_code_changes {
+            outer_draft
+                .committed_events
+                .extend(committed_code_change_events(
+                    scope,
+                    &runtime_before,
+                    &runtime,
+                    &local_draft.effects,
+                ));
+        }
 
         if local_draft.halt_requested {
             outer_draft.halt_requested = true;
@@ -1594,7 +1609,7 @@ fn condition_matches(
         codegrid_model::ConditionPrefix::Flag => thread.status_flag == 1,
         _ => registers[usize::from(thread.register_pointer)] == prefix.value(),
     };
-    if mode.scope == crate::ExecutionScope::Outer {
+    if mode.scope == crate::ExecutionScope::Outer && draft.collect_observations {
         draft.conditions.push(crate::ConditionObservation {
             thread_id: thread.id,
             cell,

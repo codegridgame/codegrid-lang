@@ -85,6 +85,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "codegrid-symbolic"
+version = "0.0.0"
+dependencies = [
+ "codegrid-compiler",
+ "codegrid-ir",
+ "codegrid-model",
+ "codegrid-vm",
+]
+
+[[package]]
 name = "codegrid-syntax"
 version = "0.0.0"
 dependencies = [

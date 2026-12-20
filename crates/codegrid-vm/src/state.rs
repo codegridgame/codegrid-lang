@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
-use codegrid_ir::{ScopedProgram, VerifiedProgram};
+use codegrid_ir::{Board, ScopedProgram, VerifiedProgram};
 use codegrid_model::{Direction, InstructionStackItem, Value};
 
 use crate::thread::{ExecutionPhase, ThreadState};
@@ -30,7 +31,7 @@ pub enum InputReplaceError {
 /// One isolated execution instance over a verified immutable program.
 pub struct Vm {
     pub(super) config: VmConfig,
-    pub(super) verified_program: VerifiedProgram,
+    pub(super) verified_program: Arc<VerifiedProgram>,
     pub(super) registers: [Value; 10],
     pub(super) memory: Memory,
     pub(super) input: VecDeque<Value>,
@@ -58,39 +59,17 @@ impl Vm {
         initial_memory: BTreeMap<MemoryAddress, Value>,
         config: VmConfig,
     ) -> Result<Self, VmInitializationError> {
-        let main = &program.program().outer.main;
         let mut threads = Vec::new();
-
-        for (index, cell) in main.cells.iter().enumerate() {
-            let Some(direction) = cell.entry else {
-                continue;
-            };
-            let id = u64::try_from(threads.len())
-                .map_err(|_| VmInitializationError::InitialThreadIdOverflow)?;
-            let position = Coordinate {
-                x: index % main.width,
-                y: index / main.width,
-            };
-            threads.push(ThreadState::initial(
-                id,
-                position,
-                direction,
-                outer_thread_state(config.seed(), id),
-            ));
-        }
-
-        if threads.is_empty() {
-            threads.push(ThreadState::initial(
-                0,
-                Coordinate { x: 0, y: 0 },
-                Direction::Right,
-                outer_thread_state(config.seed(), 0),
-            ));
-        }
+        let verified_program = Arc::new(program);
+        initialize_threads(
+            &mut threads,
+            &verified_program.program().outer.main,
+            config.seed(),
+        )?;
 
         Ok(Self {
-            verified_program: program.clone(),
-            runtime_program: program.program().outer.clone(),
+            runtime_program: verified_program.program().outer.clone(),
+            verified_program,
             config,
             registers: [0; 10],
             memory: Memory::from_cells(initial_memory),
@@ -102,6 +81,35 @@ impl Vm {
             terminal_errors: Vec::new(),
             terminal_fault: None,
         })
+    }
+
+    /// Starts a fresh independent case for the internal batch runner.
+    ///
+    /// The immutable verified program and VM configuration are retained. All
+    /// mutable execution state is reset, including runtime code, registers,
+    /// threads and their stacks/PRNG state, memory, input/output and metrics.
+    pub(crate) fn reset_for_batch(
+        &mut self,
+        input: &[Value],
+        initial_memory: &BTreeMap<MemoryAddress, Value>,
+    ) -> Result<(), VmInitializationError> {
+        initialize_threads(
+            &mut self.threads,
+            &self.verified_program.program().outer.main,
+            self.config.seed(),
+        )?;
+        self.runtime_program
+            .clone_from(&self.verified_program.program().outer);
+        self.registers = [0; 10];
+        self.memory.reset_from_cells(initial_memory);
+        self.input.clear();
+        self.input.extend(input.iter().copied());
+        self.output.clear();
+        self.metrics = RuntimeMetrics::default();
+        self.status = VmStatus::Running;
+        self.terminal_errors.clear();
+        self.terminal_fault = None;
+        Ok(())
     }
 
     pub const fn status(&self) -> VmStatus {
@@ -187,6 +195,53 @@ impl Vm {
     pub fn snapshot_view(&self) -> VmSnapshotView<'_> {
         VmSnapshotView { vm: self }
     }
+}
+
+fn initialize_threads(
+    threads: &mut Vec<ThreadState>,
+    main: &Board,
+    seed: u64,
+) -> Result<(), VmInitializationError> {
+    let mut thread_count = 0;
+    for (index, cell) in main.cells.iter().enumerate() {
+        let Some(direction) = cell.entry else {
+            continue;
+        };
+        let id = u64::try_from(thread_count)
+            .map_err(|_| VmInitializationError::InitialThreadIdOverflow)?;
+        let position = Coordinate {
+            x: index % main.width,
+            y: index / main.width,
+        };
+        let rng_state = outer_thread_state(seed, id);
+        if let Some(thread) = threads.get_mut(thread_count) {
+            thread.reset_to_initial(id, position, direction, rng_state);
+        } else {
+            threads.push(ThreadState::initial(id, position, direction, rng_state));
+        }
+        thread_count += 1;
+    }
+
+    if thread_count == 0 {
+        if let Some(thread) = threads.first_mut() {
+            thread.reset_to_initial(
+                0,
+                Coordinate { x: 0, y: 0 },
+                Direction::Right,
+                outer_thread_state(seed, 0),
+            );
+        } else {
+            threads.push(ThreadState::initial(
+                0,
+                Coordinate { x: 0, y: 0 },
+                Direction::Right,
+                outer_thread_state(seed, 0),
+            ));
+        }
+        thread_count = 1;
+    }
+    threads.truncate(thread_count);
+    Ok(())
 }
 
 /// Read-only borrowed access to the current VM state.
