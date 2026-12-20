@@ -271,9 +271,10 @@ pub struct EvaluatedSymbolicPath {
     pub final_registers: [Value; 10],
     pub final_flag: bool,
     pub final_register_pointer: u8,
-    /// True only when a loop summary proves this input belongs to the complete
-    /// summarized family. Unsummarized witness paths are not general formulas
-    /// for their other matching inputs.
+    /// True only when a loop summary proves outputs, final registers, final
+    /// FLAG, pointer, and logical step count for this input family. The proof
+    /// is valid only when `path_conditions_match` is also true. Unsummarized
+    /// witness paths are not general formulas for their other inputs.
     pub full_input_family_proven: bool,
 }
 
@@ -1697,16 +1698,18 @@ fn summarize_affine_loop(
             continue;
         }
         let iterations = first.registers[counter];
-        let mut replacements = BTreeMap::new();
+        let mut register_formulas = first.registers;
         for delta in &deltas {
             let register = usize::from(delta.register);
-            let expression = match delta.delta {
+            register_formulas[register] = match delta.delta {
                 1 => arena.add(first.registers[register], iterations)?,
                 -1 => arena.subtract(first.registers[register], iterations)?,
                 _ => unreachable!(),
             };
-            replacements.insert(last.registers[register], expression);
         }
+        let Some(replacements) = register_replacements(last.registers, register_formulas) else {
+            continue;
+        };
         let output_start = first.output_count;
         let mut generalized_outputs = outputs.to_vec();
         let mut outputs_ok = true;
@@ -1721,10 +1724,15 @@ fn summarize_affine_loop(
             continue;
         }
         let mut generalized_registers = *final_registers;
-        for register in &mut generalized_registers {
-            if let Some(replacement) = replacements.get(register).copied() {
-                *register = replacement;
+        for register in 0..10 {
+            if generalized_registers[register] != last.registers[register] {
+                outputs_ok = false;
+                break;
             }
+            generalized_registers[register] = register_formulas[register];
+        }
+        if !outputs_ok {
+            continue;
         }
 
         let mut generalized_conditions = conditions.clone();
@@ -1753,6 +1761,24 @@ fn summarize_affine_loop(
         }));
     }
     Ok(None)
+}
+
+pub(super) fn register_replacements(
+    final_registers: [ByteExpr; 10],
+    generalized_registers: [ByteExpr; 10],
+) -> Option<BTreeMap<ByteExpr, ByteExpr>> {
+    let mut replacements = BTreeMap::new();
+    for (final_expression, generalized_expression) in
+        final_registers.into_iter().zip(generalized_registers)
+    {
+        if replacements
+            .insert(final_expression, generalized_expression)
+            .is_some_and(|existing| existing != generalized_expression)
+        {
+            return None;
+        }
+    }
+    Some(replacements)
 }
 
 fn cycle_step_count(pair: &[LoopHeaderSnapshot]) -> Option<u64> {

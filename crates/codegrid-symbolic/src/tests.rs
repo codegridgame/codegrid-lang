@@ -491,6 +491,18 @@ fn affine_summary_rejects_internal_data_and_flag_conditions() {
 }
 
 #[test]
+fn affine_summary_rejects_ambiguous_register_expression_aliases() {
+    let final_expression = crate::ByteExpr(3);
+    let common = [final_expression; 10];
+    let mut generalized = [crate::ByteExpr(4); 10];
+    generalized[7] = crate::ByteExpr(5);
+    assert!(super::execute::register_replacements(common, generalized).is_none());
+
+    generalized[7] = crate::ByteExpr(4);
+    assert!(super::execute::register_replacements(common, generalized).is_some());
+}
+
+#[test]
 fn trace_range_replay_is_exact_and_rejects_out_of_range_requests() {
     let program = verified("~> , + . ;");
     let options =
