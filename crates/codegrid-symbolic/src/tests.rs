@@ -3,8 +3,9 @@ use std::num::NonZeroUsize;
 use codegrid_compiler::compile;
 
 use crate::{
-    execute_path, validate_supported, ExpressionNode, PathTermination, SymbolicError,
-    SymbolicOptions, SymbolicResourceLimit,
+    execute_path, execute_path_with_options, replay_trace_range, validate_supported,
+    ExpressionNode, PathTermination, SymbolicError, SymbolicExecutionOptions, SymbolicOptions,
+    SymbolicResourceLimit,
 };
 
 fn verified(source: &str) -> codegrid_ir::VerifiedProgram {
@@ -321,4 +322,186 @@ fn step_and_expression_resource_limits_remain_distinct() {
             SymbolicResourceLimit::ExpressionNodes
         ))
     );
+}
+
+#[test]
+fn affine_zero_countdown_loop_is_summarized_and_keeps_exact_steps() {
+    let source = ", } , v\n_ . { ?0<\n_ _ _ -\n_ _ _ {\n_ _ _ +\n_ _ _ }";
+    let options = || {
+        SymbolicOptions::new(2000).with_stop_after_outputs(NonZeroUsize::new(1).expect("nonzero"))
+    };
+    for (count, expected_output, expected_steps) in [(2, 2, 19), (255, 255, 1537)] {
+        let program = verified(source);
+        let ordinary = execute_path(&program, &[0, count], options()).unwrap();
+        let summarized = execute_path_with_options(
+            &program,
+            &[0, count],
+            options(),
+            SymbolicExecutionOptions::SUMMARY,
+        )
+        .unwrap();
+
+        assert_eq!(ordinary.outputs[0].value, expected_output);
+        assert_eq!(summarized.outputs[0].value, expected_output);
+        assert_eq!(summarized.vm_steps, expected_steps);
+        assert_eq!(summarized.vm_steps_executed, expected_steps);
+        assert_eq!(summarized.steps.len(), 0);
+        assert_eq!(summarized.loop_summaries.len(), 1);
+        let summary = &summarized.loop_summaries[0];
+        assert_eq!(summary.sample_iterations, count);
+        assert_eq!(summary.steps_per_iteration, 6);
+        assert_eq!(summary.covered_vm_steps, u64::from(count) * 6);
+        assert_eq!(summary.counter_register, 1);
+        assert_eq!(summary.counter_delta, -1);
+        assert!(summary.register_deltas.contains(&crate::RegisterDelta {
+            register: 0,
+            delta: 1,
+        }));
+        assert_eq!(summarized.summarized_vm_steps, u64::from(count) * 6);
+        assert!(summarized.path_conditions.len() < ordinary.path_conditions.len());
+        assert!(matches!(
+            summarized.expressions[summarized.outputs[0].expression.index() as usize],
+            ExpressionNode::Add { .. }
+        ));
+    }
+}
+
+#[test]
+fn affine_loop_summary_requires_two_iterations_and_falls_back_at_zero_or_one() {
+    let source = ", } , v\n_ . { ?0<\n_ _ _ -\n_ _ _ {\n_ _ _ +\n_ _ _ }";
+    for count in [0, 1] {
+        let path = execute_path_with_options(
+            &verified(source),
+            &[0, count],
+            SymbolicOptions::new(32)
+                .with_stop_after_outputs(NonZeroUsize::new(1).expect("nonzero")),
+            SymbolicExecutionOptions::SUMMARY,
+        )
+        .unwrap();
+        assert!(path.loop_summaries.is_empty());
+        assert_eq!(path.vm_steps, 7 + 6 * u64::from(count));
+    }
+}
+
+#[test]
+fn rejected_affine_summary_preserves_the_original_guards_and_outputs() {
+    let source = ", } , v\n_ . { ?0<\n_ _ _ -\n_ _ _ {\n_ _ _ +\n_ _ _ }";
+    for max_steps in [19, 20] {
+        let options = || {
+            SymbolicOptions::new(max_steps)
+                .with_stop_after_outputs(NonZeroUsize::new(1).expect("nonzero"))
+        };
+        let detailed = execute_path(&verified(source), &[0, 2], options()).unwrap();
+        let summary = execute_path_with_options(
+            &verified(source),
+            &[0, 2],
+            options(),
+            SymbolicExecutionOptions::SUMMARY,
+        )
+        .unwrap();
+        assert!(summary.loop_summaries.is_empty());
+        assert_eq!(summary.path_conditions, detailed.path_conditions);
+        assert_eq!(summary.outputs, detailed.outputs);
+        assert_eq!(summary.expressions, detailed.expressions);
+        assert_eq!(summary.vm_steps, 19);
+    }
+}
+
+#[test]
+fn affine_summary_evaluates_all_byte_pairs_and_exact_logical_steps() {
+    let source = ", } , v\n_ . { ?0<\n_ _ _ -\n_ _ _ {\n_ _ _ +\n_ _ _ }";
+    let options =
+        SymbolicOptions::new(2000).with_stop_after_outputs(NonZeroUsize::new(1).expect("nonzero"));
+    let path = execute_path_with_options(
+        &verified(source),
+        &[0, 255],
+        options,
+        SymbolicExecutionOptions::SUMMARY,
+    )
+    .unwrap();
+    assert_eq!(path.loop_summaries.len(), 1);
+    assert!(path.expressions.len() < 32);
+    for a in 0..=u8::MAX {
+        for b in 0..=u8::MAX {
+            let evaluated = path.evaluate(&[a, b]).unwrap();
+            assert!(evaluated.path_conditions_match);
+            assert!(evaluated.full_input_family_proven);
+            assert_eq!(evaluated.outputs, [a.wrapping_add(b)]);
+            assert_eq!(evaluated.logical_vm_steps, 7 + 6 * u64::from(b));
+        }
+    }
+}
+
+#[test]
+fn affine_summary_respects_exact_step_limit_and_wrapping_output() {
+    let source = ", } , v\n_ . { ?0<\n_ _ _ -\n_ _ _ {\n_ _ _ +\n_ _ _ }";
+    let with_output_limit = |steps| {
+        SymbolicOptions::new(steps).with_stop_after_outputs(NonZeroUsize::new(1).expect("nonzero"))
+    };
+    let short = execute_path_with_options(
+        &verified(source),
+        &[0, 255],
+        with_output_limit(1536),
+        SymbolicExecutionOptions::SUMMARY,
+    )
+    .unwrap();
+    assert_eq!(short.termination, PathTermination::StepLimitReached);
+    assert!(short.outputs.is_empty());
+    assert!(short.loop_summaries.is_empty());
+    assert_eq!(short.vm_steps, 1536);
+
+    let exact = execute_path_with_options(
+        &verified(source),
+        &[0, 255],
+        with_output_limit(1537),
+        SymbolicExecutionOptions::SUMMARY,
+    )
+    .unwrap();
+    assert_eq!(exact.outputs[0].value, 255);
+    assert_eq!(exact.vm_steps, 1537);
+    assert_eq!(exact.loop_summaries.len(), 1);
+    for (a, b, expected) in [(0, 0, 0), (255, 1, 0), (255, 255, 254)] {
+        let evaluated = exact.evaluate(&[a, b]).unwrap();
+        assert!(evaluated.full_input_family_proven);
+        assert_eq!(evaluated.outputs, [expected]);
+        assert_eq!(evaluated.logical_vm_steps, 7 + 6 * u64::from(b));
+        assert_eq!(evaluated.final_registers[0], expected);
+        assert_eq!(evaluated.final_registers[1], 0);
+        assert!(!evaluated.final_flag);
+        assert_eq!(evaluated.final_register_pointer, 0);
+    }
+}
+
+#[test]
+fn affine_summary_rejects_internal_data_and_flag_conditions() {
+    for source in [
+        ", } , v\n_ . { ?0<\n_ _ _ -\n_ _ _ {\n_ _ _ ?0+\n_ _ _ }",
+        ", } , v\n_ . { ?0<\n_ _ _ -\n_ _ _ {\n_ _ _ ?!+\n_ _ _ }",
+    ] {
+        let path = execute_path_with_options(
+            &verified(source),
+            &[0, 2],
+            SymbolicOptions::new(64)
+                .with_stop_after_outputs(NonZeroUsize::new(1).expect("nonzero")),
+            SymbolicExecutionOptions::SUMMARY,
+        )
+        .unwrap();
+        assert!(path.loop_summaries.is_empty());
+    }
+}
+
+#[test]
+fn trace_range_replay_is_exact_and_rejects_out_of_range_requests() {
+    let program = verified("~> , + . ;");
+    let options =
+        SymbolicOptions::new(16).with_stop_after_outputs(NonZeroUsize::new(1).expect("nonzero"));
+    let full = execute_path(&program, &[4], options).unwrap();
+    let range = replay_trace_range(&program, &[4], options, 1..3).unwrap();
+    assert_eq!(range.steps, full.steps[1..3]);
+    assert_eq!(range.vm_steps, full.vm_steps);
+    assert_eq!(range.outputs, full.outputs);
+    assert!(matches!(
+        replay_trace_range(&program, &[4], options, 0..99),
+        Err(SymbolicError::TraceRangeUnavailable { .. })
+    ));
 }

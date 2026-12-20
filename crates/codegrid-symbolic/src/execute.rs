@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::num::NonZeroUsize;
+use std::ops::Range;
 
 use codegrid_ir::{Board, BoardId, CodeGridId, ScopedProgram, VerifiedProgram};
 use codegrid_model::{
-    AttachmentInstruction, ConditionPrefix, InstructionStackItem, PageDirection, PointerDirection,
-    PrimaryInstruction, ShiftDirection, Slot, Value,
+    AttachmentInstruction, ConditionPrefix, Direction, InstructionStackItem, PageDirection,
+    PointerDirection, PrimaryInstruction, ShiftDirection, Slot, Value,
 };
 use codegrid_vm::{
     ExecutionScope, InstructionKind, RuntimeError, StaticCellId, ThreadPhaseSnapshot, Vm, VmConfig,
@@ -22,6 +23,24 @@ pub struct SymbolicOptions {
     pub stop_after_outputs: Option<NonZeroUsize>,
     pub max_expression_nodes: Option<usize>,
     pub seed: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SymbolicExecutionOptions {
+    pub include_steps: bool,
+    pub summarize_affine_loops: bool,
+}
+
+impl SymbolicExecutionOptions {
+    pub const DETAILED: Self = Self {
+        include_steps: true,
+        summarize_affine_loops: false,
+    };
+
+    pub const SUMMARY: Self = Self {
+        include_steps: false,
+        summarize_affine_loops: true,
+    };
 }
 
 impl SymbolicOptions {
@@ -85,6 +104,15 @@ pub enum SymbolicError {
     VmInitialization(VmInitializationError),
     ResourceLimit(SymbolicResourceLimit),
     ExpressionIndexOverflow,
+    TraceRangeUnavailable {
+        start: u64,
+        end: u64,
+        available: u64,
+    },
+    InvalidTraceRange {
+        start: u64,
+        end: u64,
+    },
     Invariant(SymbolicInvariant),
 }
 
@@ -112,6 +140,17 @@ impl fmt::Display for SymbolicError {
             }
             Self::ExpressionIndexOverflow => {
                 formatter.write_str("symbolic expression index overflow")
+            }
+            Self::TraceRangeUnavailable {
+                start,
+                end,
+                available,
+            } => write!(
+                formatter,
+                "trace range [{start}, {end}) exceeds {available} available VM steps"
+            ),
+            Self::InvalidTraceRange { start, end } => {
+                write!(formatter, "invalid trace range [{start}, {end})")
             }
             Self::Invariant(invariant) => {
                 write!(formatter, "symbolic VM invariant failed: {invariant:?}")
@@ -186,7 +225,121 @@ pub struct SymbolicPath {
     pub outputs: Vec<SymbolicOutput>,
     pub steps: Vec<SymbolicStep>,
     pub termination: PathTermination,
+    /// Exact logical VM transitions committed for this concrete input.
     pub vm_steps: u64,
+    /// VM transitions actually committed while constructing this path.
+    pub vm_steps_executed: u64,
+    /// Logical transitions represented by loop summaries. This may overlap
+    /// `vm_steps_executed`, because the concrete witness is still run by VM.
+    pub summarized_vm_steps: u64,
+    pub loop_summaries: Vec<AffineLoopSummary>,
+    /// Symbolic register state at this path's final transition boundary.
+    pub final_registers: [ByteExpr; 10],
+    pub final_flag: BoolExpr,
+    pub final_register_pointer: u8,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegisterDelta {
+    pub register: u8,
+    /// Signed byte delta in the range -1..=1.
+    pub delta: i16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AffineLoopSummary {
+    /// Zero-based half-open logical step range for the summarized iterations.
+    pub start_step: u64,
+    pub end_step: u64,
+    /// Symbolic byte counter at the first observed loop header.
+    pub iterations: ByteExpr,
+    pub sample_iterations: u8,
+    pub steps_per_iteration: u64,
+    pub covered_vm_steps: u64,
+    pub counter_register: u8,
+    pub counter_delta: i16,
+    /// The summary is proven for every byte counter value through this bound.
+    pub counter_max_value: u8,
+    pub register_deltas: Vec<RegisterDelta>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EvaluatedSymbolicPath {
+    pub path_conditions_match: bool,
+    pub outputs: Vec<Value>,
+    pub logical_vm_steps: u64,
+    pub final_registers: [Value; 10],
+    pub final_flag: bool,
+    pub final_register_pointer: u8,
+    /// True only when a loop summary proves this input belongs to the complete
+    /// summarized family. Unsummarized witness paths are not general formulas
+    /// for their other matching inputs.
+    pub full_input_family_proven: bool,
+}
+
+impl SymbolicPath {
+    /// Evaluates this neutral path for another byte input tuple.
+    ///
+    /// A summarized path reports its exact logical step count for the input;
+    /// ordinary paths report the concrete witness count stored in `vm_steps`.
+    pub fn evaluate(
+        &self,
+        inputs: &[Value],
+    ) -> Result<EvaluatedSymbolicPath, crate::ExpressionEvaluationError> {
+        let path_conditions_match = self
+            .path_conditions
+            .iter()
+            .map(|condition| {
+                crate::expression::evaluate_bool(&self.expressions, *condition, inputs)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .all(|value| value);
+        let outputs = self
+            .outputs
+            .iter()
+            .map(|output| {
+                crate::expression::evaluate_byte(&self.expressions, output.expression, inputs)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let final_registers = self
+            .final_registers
+            .iter()
+            .map(|register| crate::expression::evaluate_byte(&self.expressions, *register, inputs))
+            .collect::<Result<Vec<_>, _>>()?
+            .try_into()
+            .map_err(|_| crate::ExpressionEvaluationError::InvalidSummary)?;
+        let final_flag =
+            crate::expression::evaluate_bool(&self.expressions, self.final_flag, inputs)?;
+        let mut logical_vm_steps = self.vm_steps;
+        if let Some(summary) = self.loop_summaries.first() {
+            let iterations = u64::from(crate::expression::evaluate_byte(
+                &self.expressions,
+                summary.iterations,
+                inputs,
+            )?);
+            let base_steps = self
+                .vm_steps
+                .checked_sub(summary.covered_vm_steps)
+                .ok_or(crate::ExpressionEvaluationError::InvalidSummary)?;
+            logical_vm_steps = base_steps
+                .checked_add(
+                    iterations
+                        .checked_mul(summary.steps_per_iteration)
+                        .ok_or(crate::ExpressionEvaluationError::StepCountOverflow)?,
+                )
+                .ok_or(crate::ExpressionEvaluationError::StepCountOverflow)?;
+        }
+        Ok(EvaluatedSymbolicPath {
+            path_conditions_match,
+            outputs,
+            logical_vm_steps,
+            final_registers,
+            final_flag,
+            final_register_pointer: self.final_register_pointer,
+            full_input_family_proven: !self.loop_summaries.is_empty() && path_conditions_match,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -226,6 +379,32 @@ struct SymbolicState {
     code: BTreeMap<CodeLocation, Option<ByteExpr>>,
     memory: BTreeMap<codegrid_vm::Page, ArrayExpr>,
     input_index: u32,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct HeaderControlKey {
+    cell: StaticCellId,
+    direction: Direction,
+    register_pointer: u8,
+    page: codegrid_vm::Page,
+}
+
+#[derive(Clone, Debug)]
+struct LoopHeaderSnapshot {
+    trace_index: usize,
+    committed_steps: u64,
+    registers: [ByteExpr; 10],
+    concrete_registers: [Value; 10],
+    flag: BoolExpr,
+    concrete_flag: u8,
+    input_index: u32,
+    output_count: usize,
+}
+
+#[derive(Clone, Debug)]
+struct LoopHeaderSeries {
+    baseline_conditions: BTreeSet<BoolExpr>,
+    snapshots: Vec<LoopHeaderSnapshot>,
 }
 
 /// Validates the complete program surface handled by this symbolic executor.
@@ -300,6 +479,20 @@ pub fn execute_path(
     inputs: &[Value],
     options: SymbolicOptions,
 ) -> Result<SymbolicPath, SymbolicError> {
+    execute_path_with_options(program, inputs, options, SymbolicExecutionOptions::DETAILED)
+}
+
+/// Executes one real VM path, with optional compact affine-loop summaries.
+///
+/// Summaries are produced only after checking two complete iterations and the
+/// remainder of the concrete path against the same control and affine transfer.
+/// Unsupported or ambiguous loops remain ordinary concrete symbolic paths.
+pub fn execute_path_with_options(
+    program: &VerifiedProgram,
+    inputs: &[Value],
+    options: SymbolicOptions,
+    execution_options: SymbolicExecutionOptions,
+) -> Result<SymbolicPath, SymbolicError> {
     validate_supported(program)?;
     let mut vm = Vm::new(
         program.clone(),
@@ -331,6 +524,7 @@ pub fn execute_path(
     let mut conditions = BTreeSet::new();
     let mut outputs = Vec::new();
     let mut trace = Vec::new();
+    let mut loop_headers = BTreeMap::<HeaderControlKey, LoopHeaderSeries>::new();
     let mut termination = PathTermination::StepLimitReached;
 
     for _ in 0..options.max_steps {
@@ -342,6 +536,10 @@ pub fn execute_path(
             frame_depth,
             initial_phase,
             resume_cell,
+            current_board,
+            current_position,
+            current_direction,
+            phase,
         ) = {
             let view = vm.snapshot_view();
             let thread = view
@@ -372,8 +570,64 @@ pub fn execute_path(
                     ThreadPhaseSnapshot::Normal | ThreadPhaseSnapshot::Fold { .. }
                 ),
                 resume_cell,
+                thread.board(),
+                thread.position(),
+                thread.direction(),
+                phase,
             )
         };
+
+        if execution_options.summarize_affine_loops
+            && matches!(phase, ThreadPhaseSnapshot::Normal)
+            && frame_depth == 0
+            && resume_cell.is_none()
+            && state.data_stack.is_empty()
+            && state.instruction_stack.is_empty()
+            && state.call_stack.is_empty()
+            && state.memory.is_empty()
+        {
+            let cell = StaticCellId {
+                code_grid: CodeGridId::Outer,
+                board: current_board,
+                folded_block: None,
+                position: current_position,
+            };
+            if cell_parts(&runtime, cell).1 == Some(ConditionPrefix::Zero) {
+                let registers = {
+                    let view = vm.snapshot_view();
+                    let thread = view
+                        .threads()
+                        .next()
+                        .ok_or(SymbolicError::Invariant(SymbolicInvariant::MissingThread))?;
+                    *thread.private_registers().unwrap_or(view.registers())
+                };
+                let key = HeaderControlKey {
+                    cell,
+                    direction: current_direction,
+                    register_pointer,
+                    page: page.clone(),
+                };
+                let series = loop_headers.entry(key).or_insert_with(|| LoopHeaderSeries {
+                    baseline_conditions: conditions.clone(),
+                    snapshots: Vec::new(),
+                });
+                series.snapshots.push(LoopHeaderSnapshot {
+                    trace_index: trace.len(),
+                    committed_steps: vm.snapshot_view().committed_steps(),
+                    registers: state.registers,
+                    concrete_registers: registers,
+                    flag: state.flag,
+                    concrete_flag: vm
+                        .snapshot_view()
+                        .threads()
+                        .next()
+                        .ok_or(SymbolicError::Invariant(SymbolicInvariant::MissingThread))?
+                        .status_flag(),
+                    input_index: state.input_index,
+                    output_count: outputs.len(),
+                });
+            }
+        }
 
         let prepared = vm.prepare_step();
         let operations = prepared.report().footprint.operations.clone();
@@ -974,14 +1228,739 @@ pub fn execute_path(
         }
     }
 
+    let vm_steps = vm.snapshot_view().committed_steps();
+    let (final_register_pointer, final_concrete_flag) = {
+        let view = vm.snapshot_view();
+        let thread = view
+            .threads()
+            .next()
+            .ok_or(SymbolicError::Invariant(SymbolicInvariant::MissingThread))?;
+        (thread.register_pointer(), thread.status_flag())
+    };
+    let mut final_registers = state.registers;
+    let mut final_flag = state.flag;
+    let mut loop_summaries = Vec::new();
+    if execution_options.summarize_affine_loops {
+        if let Some(summary) = summarize_affine_loop(
+            &mut arena,
+            &mut conditions,
+            &mut outputs,
+            &trace,
+            &loop_headers,
+            vm_steps,
+            options.max_steps,
+            &termination,
+            &mut final_registers,
+            final_flag,
+            final_concrete_flag,
+        )? {
+            loop_summaries.push(summary);
+        }
+    }
+    let mut expressions = arena.nodes().to_vec();
+    if !loop_summaries.is_empty() {
+        compact_symbolic_expressions(
+            &mut expressions,
+            &mut conditions,
+            &mut outputs,
+            &mut loop_summaries,
+            &mut final_registers,
+            &mut final_flag,
+        )?;
+    }
     Ok(SymbolicPath {
-        expressions: arena.nodes().to_vec(),
+        expressions,
         path_conditions: conditions.into_iter().collect(),
         outputs,
-        steps: trace,
+        steps: if execution_options.include_steps {
+            trace
+        } else {
+            Vec::new()
+        },
         termination,
-        vm_steps: vm.snapshot_view().committed_steps(),
+        vm_steps,
+        vm_steps_executed: vm_steps,
+        summarized_vm_steps: loop_summaries
+            .iter()
+            .map(|summary| summary.covered_vm_steps)
+            .sum(),
+        loop_summaries,
+        final_registers,
+        final_flag,
+        final_register_pointer,
     })
+}
+
+/// Replays the concrete VM from its initial state and returns an exact trace
+/// slice using zero-based, half-open step indices. Out-of-range requests fail
+/// instead of returning a silently truncated slice.
+pub fn replay_trace_range(
+    program: &VerifiedProgram,
+    inputs: &[Value],
+    options: SymbolicOptions,
+    range: Range<u64>,
+) -> Result<SymbolicPath, SymbolicError> {
+    if range.start > range.end {
+        return Err(SymbolicError::InvalidTraceRange {
+            start: range.start,
+            end: range.end,
+        });
+    }
+    let mut path = execute_path(program, inputs, options)?;
+    let available = u64::try_from(path.steps.len()).unwrap_or(u64::MAX);
+    if range.end > available {
+        return Err(SymbolicError::TraceRangeUnavailable {
+            start: range.start,
+            end: range.end,
+            available,
+        });
+    }
+    let start = usize::try_from(range.start).map_err(|_| SymbolicError::TraceRangeUnavailable {
+        start: range.start,
+        end: range.end,
+        available,
+    })?;
+    let end = usize::try_from(range.end).map_err(|_| SymbolicError::TraceRangeUnavailable {
+        start: range.start,
+        end: range.end,
+        available,
+    })?;
+    path.steps = path.steps[start..end].to_vec();
+    Ok(path)
+}
+
+fn compact_symbolic_expressions(
+    nodes: &mut Vec<ExpressionNode>,
+    conditions: &mut BTreeSet<BoolExpr>,
+    outputs: &mut [SymbolicOutput],
+    summaries: &mut [AffineLoopSummary],
+    final_registers: &mut [ByteExpr; 10],
+    final_flag: &mut BoolExpr,
+) -> Result<(), SymbolicError> {
+    fn mark(
+        index: u32,
+        nodes: &[ExpressionNode],
+        kept: &mut BTreeSet<u32>,
+    ) -> Result<(), SymbolicError> {
+        if !kept.insert(index) {
+            return Ok(());
+        }
+        let node = nodes
+            .get(index as usize)
+            .ok_or(SymbolicError::Invariant(SymbolicInvariant::OutputMismatch))?;
+        match node {
+            ExpressionNode::Input { .. }
+            | ExpressionNode::ByteConstant { .. }
+            | ExpressionNode::BoolConstant { .. }
+            | ExpressionNode::ArrayConstant { .. } => {}
+            ExpressionNode::Add { left, right }
+            | ExpressionNode::Subtract { left, right }
+            | ExpressionNode::Nand { left, right }
+            | ExpressionNode::ShiftLeft {
+                value: left,
+                amount: right,
+            }
+            | ExpressionNode::LogicalShiftRight {
+                value: left,
+                amount: right,
+            }
+            | ExpressionNode::Equal { left, right }
+            | ExpressionNode::UnsignedLessThan { left, right }
+            | ExpressionNode::UnsignedGreaterThan { left, right } => {
+                mark(left.index(), nodes, kept)?;
+                mark(right.index(), nodes, kept)?;
+            }
+            ExpressionNode::BitSet { value, .. } => mark(value.index(), nodes, kept)?,
+            ExpressionNode::Not { value } => mark(value.index(), nodes, kept)?,
+            ExpressionNode::And { values } | ExpressionNode::Or { values } => {
+                for value in values {
+                    mark(value.index(), nodes, kept)?;
+                }
+            }
+            ExpressionNode::IfThenElse {
+                condition,
+                then_value,
+                else_value,
+            } => {
+                mark(condition.index(), nodes, kept)?;
+                mark(then_value.index(), nodes, kept)?;
+                mark(else_value.index(), nodes, kept)?;
+            }
+            ExpressionNode::ArrayStore {
+                array,
+                address,
+                value,
+            } => {
+                mark(array.index(), nodes, kept)?;
+                mark(address.index(), nodes, kept)?;
+                mark(value.index(), nodes, kept)?;
+            }
+            ExpressionNode::ArraySelect { array, address } => {
+                mark(array.index(), nodes, kept)?;
+                mark(address.index(), nodes, kept)?;
+            }
+        }
+        Ok(())
+    }
+
+    let old_nodes = nodes.as_slice();
+    let mut kept = BTreeSet::new();
+    for condition in conditions.iter() {
+        mark(condition.index(), old_nodes, &mut kept)?;
+    }
+    for output in outputs.iter() {
+        mark(output.expression.index(), old_nodes, &mut kept)?;
+    }
+    for summary in summaries.iter() {
+        mark(summary.iterations.index(), old_nodes, &mut kept)?;
+    }
+    for register in final_registers.iter() {
+        mark(register.index(), old_nodes, &mut kept)?;
+    }
+    mark(final_flag.index(), old_nodes, &mut kept)?;
+    let remap = kept
+        .iter()
+        .enumerate()
+        .map(|(new, old)| (*old, new as u32))
+        .collect::<BTreeMap<_, _>>();
+    let mapped = |index: u32| {
+        remap
+            .get(&index)
+            .copied()
+            .ok_or(SymbolicError::Invariant(SymbolicInvariant::OutputMismatch))
+    };
+    let mut compacted = Vec::with_capacity(kept.len());
+    for old_index in &kept {
+        let node = old_nodes
+            .get(*old_index as usize)
+            .ok_or(SymbolicError::Invariant(SymbolicInvariant::OutputMismatch))?;
+        let node = match node {
+            ExpressionNode::Input { index } => ExpressionNode::Input { index: *index },
+            ExpressionNode::ByteConstant { value } => {
+                ExpressionNode::ByteConstant { value: *value }
+            }
+            ExpressionNode::BoolConstant { value } => {
+                ExpressionNode::BoolConstant { value: *value }
+            }
+            ExpressionNode::Add { left, right } => ExpressionNode::Add {
+                left: ByteExpr(mapped(left.index())?),
+                right: ByteExpr(mapped(right.index())?),
+            },
+            ExpressionNode::Subtract { left, right } => ExpressionNode::Subtract {
+                left: ByteExpr(mapped(left.index())?),
+                right: ByteExpr(mapped(right.index())?),
+            },
+            ExpressionNode::Nand { left, right } => ExpressionNode::Nand {
+                left: ByteExpr(mapped(left.index())?),
+                right: ByteExpr(mapped(right.index())?),
+            },
+            ExpressionNode::ShiftLeft { value, amount } => ExpressionNode::ShiftLeft {
+                value: ByteExpr(mapped(value.index())?),
+                amount: ByteExpr(mapped(amount.index())?),
+            },
+            ExpressionNode::LogicalShiftRight { value, amount } => {
+                ExpressionNode::LogicalShiftRight {
+                    value: ByteExpr(mapped(value.index())?),
+                    amount: ByteExpr(mapped(amount.index())?),
+                }
+            }
+            ExpressionNode::Equal { left, right } => ExpressionNode::Equal {
+                left: ByteExpr(mapped(left.index())?),
+                right: ByteExpr(mapped(right.index())?),
+            },
+            ExpressionNode::UnsignedLessThan { left, right } => ExpressionNode::UnsignedLessThan {
+                left: ByteExpr(mapped(left.index())?),
+                right: ByteExpr(mapped(right.index())?),
+            },
+            ExpressionNode::UnsignedGreaterThan { left, right } => {
+                ExpressionNode::UnsignedGreaterThan {
+                    left: ByteExpr(mapped(left.index())?),
+                    right: ByteExpr(mapped(right.index())?),
+                }
+            }
+            ExpressionNode::BitSet { value, bit } => ExpressionNode::BitSet {
+                value: ByteExpr(mapped(value.index())?),
+                bit: *bit,
+            },
+            ExpressionNode::Not { value } => ExpressionNode::Not {
+                value: BoolExpr(mapped(value.index())?),
+            },
+            ExpressionNode::And { values } => ExpressionNode::And {
+                values: values
+                    .iter()
+                    .map(|value| mapped(value.index()).map(BoolExpr))
+                    .collect::<Result<_, _>>()?,
+            },
+            ExpressionNode::Or { values } => ExpressionNode::Or {
+                values: values
+                    .iter()
+                    .map(|value| mapped(value.index()).map(BoolExpr))
+                    .collect::<Result<_, _>>()?,
+            },
+            ExpressionNode::IfThenElse {
+                condition,
+                then_value,
+                else_value,
+            } => ExpressionNode::IfThenElse {
+                condition: BoolExpr(mapped(condition.index())?),
+                then_value: ByteExpr(mapped(then_value.index())?),
+                else_value: ByteExpr(mapped(else_value.index())?),
+            },
+            ExpressionNode::ArrayConstant { default_value } => ExpressionNode::ArrayConstant {
+                default_value: *default_value,
+            },
+            ExpressionNode::ArrayStore {
+                array,
+                address,
+                value,
+            } => ExpressionNode::ArrayStore {
+                array: ArrayExpr(mapped(array.index())?),
+                address: ByteExpr(mapped(address.index())?),
+                value: ByteExpr(mapped(value.index())?),
+            },
+            ExpressionNode::ArraySelect { array, address } => ExpressionNode::ArraySelect {
+                array: ArrayExpr(mapped(array.index())?),
+                address: ByteExpr(mapped(address.index())?),
+            },
+        };
+        compacted.push(node);
+    }
+    *conditions = conditions
+        .iter()
+        .map(|condition| mapped(condition.index()).map(BoolExpr))
+        .collect::<Result<_, _>>()?;
+    for output in outputs {
+        output.expression = ByteExpr(mapped(output.expression.index())?);
+    }
+    for summary in summaries {
+        summary.iterations = ByteExpr(mapped(summary.iterations.index())?);
+    }
+    for register in final_registers {
+        *register = ByteExpr(mapped(register.index())?);
+    }
+    *final_flag = BoolExpr(mapped(final_flag.index())?);
+    *nodes = compacted;
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct AffineForm {
+    coefficients: BTreeMap<u32, u8>,
+    constant: u8,
+}
+
+fn summarize_affine_loop(
+    arena: &mut ExpressionArena,
+    conditions: &mut BTreeSet<BoolExpr>,
+    outputs: &mut [SymbolicOutput],
+    trace: &[SymbolicStep],
+    headers: &BTreeMap<HeaderControlKey, LoopHeaderSeries>,
+    vm_steps: u64,
+    max_steps: u32,
+    termination: &PathTermination,
+    final_registers: &mut [ByteExpr; 10],
+    final_flag: BoolExpr,
+    final_concrete_flag: u8,
+) -> Result<Option<AffineLoopSummary>, SymbolicError> {
+    for (key, series) in headers {
+        let snapshots = &series.snapshots;
+        if snapshots.len() < 3 {
+            continue;
+        }
+        let first = &snapshots[0];
+        let last = snapshots.last().expect("three snapshots exist");
+        let counter = usize::from(key.register_pointer);
+        let sample_iterations = first.concrete_registers[counter];
+        if sample_iterations < 2
+            || last.concrete_registers[counter] != 0
+            || u64::try_from(snapshots.len() - 1).ok() != Some(u64::from(sample_iterations))
+            || first.output_count != last.output_count
+            || first.input_index != last.input_index
+            || first.flag != last.flag
+            || first.concrete_flag != last.concrete_flag
+            || last.committed_steps > vm_steps
+            || !matches!(
+                termination,
+                PathTermination::Halted | PathTermination::OutputLimitReached { .. }
+            )
+        {
+            continue;
+        }
+
+        let first_cycle = &snapshots[0..2];
+        let Some(steps_per_iteration) = cycle_step_count(first_cycle) else {
+            continue;
+        };
+        let mut signature_ok = true;
+        for pair in snapshots.windows(2) {
+            if pair[1]
+                .committed_steps
+                .saturating_sub(pair[0].committed_steps)
+                != steps_per_iteration
+                || !cycle_trace_matches(
+                    trace,
+                    pair[0].trace_index,
+                    pair[1].trace_index,
+                    trace,
+                    first_cycle[0].trace_index,
+                    first_cycle[1].trace_index,
+                )
+                || pair[0].input_index != pair[1].input_index
+                || pair[0].output_count != pair[1].output_count
+                || pair[0].flag != pair[1].flag
+                || pair[0].concrete_flag != pair[1].concrete_flag
+            {
+                signature_ok = false;
+                break;
+            }
+        }
+        if !signature_ok {
+            continue;
+        }
+
+        let mut deltas = Vec::new();
+        let mut counter_delta = None;
+        let mut affine_ok = true;
+        for register in 0..10 {
+            let mut delta = None;
+            for pair in snapshots.windows(2) {
+                let (Ok(before), Ok(after)) = (
+                    affine_form(pair[0].registers[register], arena.nodes()),
+                    affine_form(pair[1].registers[register], arena.nodes()),
+                ) else {
+                    affine_ok = false;
+                    break;
+                };
+                let Some(current_delta) = affine_delta(&before, &after) else {
+                    affine_ok = false;
+                    break;
+                };
+                if delta.is_some_and(|value| value != current_delta) {
+                    affine_ok = false;
+                    break;
+                }
+                if pair[1].concrete_registers[register]
+                    != pair[0].concrete_registers[register].wrapping_add(current_delta as u8)
+                {
+                    affine_ok = false;
+                    break;
+                }
+                delta = Some(current_delta);
+            }
+            if !affine_ok {
+                break;
+            }
+            let value = delta.unwrap_or(0);
+            if value != 0 && value != 1 && value != -1 {
+                affine_ok = false;
+                break;
+            }
+            if register == counter {
+                counter_delta = Some(value);
+            }
+            if value != 0 {
+                deltas.push(RegisterDelta {
+                    register: register as u8,
+                    delta: value,
+                });
+            }
+        }
+        if !affine_ok || counter_delta != Some(-1) {
+            continue;
+        }
+
+        // The loop's final exit and its suffix must not introduce another
+        // data-dependent branch or mutate the affine state before output.
+        if !safe_exit_suffix(trace, last.trace_index, outputs, last) {
+            continue;
+        }
+        let final_flag_constant = match arena.nodes().get(final_flag.index() as usize) {
+            Some(ExpressionNode::BoolConstant { value }) => u8::from(*value),
+            _ => continue,
+        };
+        if final_flag_constant != final_concrete_flag {
+            continue;
+        }
+        let start_step = first.committed_steps;
+        let end_step = last.committed_steps;
+        let covered_vm_steps = end_step.saturating_sub(start_step);
+        let Some(base_steps) = vm_steps.checked_sub(covered_vm_steps) else {
+            continue;
+        };
+        let Some(worst_case_steps) = u64::from(u8::MAX)
+            .checked_mul(steps_per_iteration)
+            .and_then(|loop_steps| base_steps.checked_add(loop_steps))
+        else {
+            continue;
+        };
+        if worst_case_steps > u64::from(max_steps) {
+            continue;
+        }
+        let iterations = first.registers[counter];
+        let mut replacements = BTreeMap::new();
+        for delta in &deltas {
+            let register = usize::from(delta.register);
+            let expression = match delta.delta {
+                1 => arena.add(first.registers[register], iterations)?,
+                -1 => arena.subtract(first.registers[register], iterations)?,
+                _ => unreachable!(),
+            };
+            replacements.insert(last.registers[register], expression);
+        }
+        let output_start = first.output_count;
+        let mut generalized_outputs = outputs.to_vec();
+        let mut outputs_ok = true;
+        for output in generalized_outputs.iter_mut().skip(output_start) {
+            let Some(replacement) = replacements.get(&output.expression).copied() else {
+                outputs_ok = false;
+                break;
+            };
+            output.expression = replacement;
+        }
+        if !outputs_ok || outputs.len() == output_start {
+            continue;
+        }
+        let mut generalized_registers = *final_registers;
+        for register in &mut generalized_registers {
+            if let Some(replacement) = replacements.get(register).copied() {
+                *register = replacement;
+            }
+        }
+
+        let mut generalized_conditions = conditions.clone();
+        let mut loop_counter_expressions = BTreeSet::new();
+        for snapshot in snapshots {
+            loop_counter_expressions.insert(snapshot.registers[counter]);
+        }
+        generalized_conditions.retain(|condition| {
+            series.baseline_conditions.contains(condition)
+                || !condition_is_zero_test(*condition, &loop_counter_expressions, arena.nodes())
+        });
+        *conditions = generalized_conditions;
+        outputs.clone_from_slice(&generalized_outputs);
+        *final_registers = generalized_registers;
+        return Ok(Some(AffineLoopSummary {
+            start_step,
+            end_step,
+            iterations,
+            sample_iterations,
+            steps_per_iteration,
+            covered_vm_steps,
+            counter_register: counter as u8,
+            counter_delta: -1,
+            counter_max_value: u8::MAX,
+            register_deltas: deltas,
+        }));
+    }
+    Ok(None)
+}
+
+fn cycle_step_count(pair: &[LoopHeaderSnapshot]) -> Option<u64> {
+    let [first, second] = pair else {
+        return None;
+    };
+    let steps = second.committed_steps.checked_sub(first.committed_steps)?;
+    (steps > 0).then_some(steps)
+}
+
+fn cycle_trace_matches(
+    trace: &[SymbolicStep],
+    left_start: usize,
+    left_end: usize,
+    baseline: &[SymbolicStep],
+    baseline_start: usize,
+    baseline_end: usize,
+) -> bool {
+    let Some(left) = trace.get(left_start..left_end) else {
+        return false;
+    };
+    let Some(right) = baseline.get(baseline_start..baseline_end) else {
+        return false;
+    };
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .enumerate()
+        .all(|(index, (actual, expected))| {
+            actual.cells == expected.cells
+                && actual.resume_cell == expected.resume_cell
+                && actual.register_pointer == expected.register_pointer
+                && actual.data_stack_top == expected.data_stack_top
+                && actual.output == expected.output
+                && actual.flag == expected.flag
+                && actual.code_changes.is_empty()
+                && actual.code_changes == expected.code_changes
+                && actual.cells.len() == 1
+                && actual.resume_cell.is_none()
+                && actual.output.is_none()
+                && actual.data_stack_top.is_none()
+                && actual.cells[0].attachment.is_none()
+                && (actual.cells[0].prefix.is_none()
+                    || (index == 0
+                        && actual.cells[0].prefix == Some(ConditionPrefix::Zero)
+                        && actual.cells[0].condition_matched == Some(false)
+                        && actual.cells[0].skipped))
+                && matches!(
+                    actual.cells[0].primary,
+                    None | Some(
+                        PrimaryInstruction::Add
+                            | PrimaryInstruction::Sub
+                            | PrimaryInstruction::MoveRegisterPointer(_)
+                            | PrimaryInstruction::Direction(_)
+                    )
+                )
+        })
+        && left.first().is_some_and(|step| {
+            step.cells[0].prefix == Some(ConditionPrefix::Zero)
+                && step.cells[0].condition_matched == Some(false)
+                && step.cells[0].skipped
+        })
+}
+
+fn safe_exit_suffix(
+    trace: &[SymbolicStep],
+    start: usize,
+    outputs: &[SymbolicOutput],
+    last: &LoopHeaderSnapshot,
+) -> bool {
+    if outputs.len() <= last.output_count {
+        return false;
+    }
+    trace.get(start..).is_some_and(|suffix| {
+        suffix.iter().enumerate().all(|(index, step)| {
+            step.code_changes.is_empty()
+                && step.data_stack_top.is_none()
+                && step.cells.len() == 1
+                && step.cells[0].attachment.is_none()
+                && (step.cells[0].prefix.is_none()
+                    || (index == 0
+                        && step.cells[0].prefix == Some(ConditionPrefix::Zero)
+                        && step.cells[0].condition_matched == Some(true)
+                        && !step.cells[0].skipped))
+                && matches!(
+                    step.cells[0].primary,
+                    None | Some(
+                        PrimaryInstruction::MoveRegisterPointer(_)
+                            | PrimaryInstruction::Direction(_)
+                            | PrimaryInstruction::Output
+                            | PrimaryInstruction::Halt
+                    )
+                )
+        })
+    })
+}
+
+fn affine_form(
+    expression: ByteExpr,
+    nodes: &[ExpressionNode],
+) -> Result<AffineForm, SymbolicError> {
+    fn visit(
+        expression: ByteExpr,
+        nodes: &[ExpressionNode],
+        memo: &mut BTreeMap<ByteExpr, AffineForm>,
+    ) -> Result<AffineForm, SymbolicError> {
+        if let Some(form) = memo.get(&expression) {
+            return Ok(form.clone());
+        }
+        let node = nodes
+            .get(expression.index() as usize)
+            .ok_or(SymbolicError::ExpressionIndexOverflow)?;
+        let form = match node {
+            ExpressionNode::Input { index } => AffineForm {
+                coefficients: BTreeMap::from([(*index, 1)]),
+                constant: 0,
+            },
+            ExpressionNode::ByteConstant { value } => AffineForm {
+                coefficients: BTreeMap::new(),
+                constant: *value,
+            },
+            ExpressionNode::Add { left, right } => combine_affine(
+                visit(*left, nodes, memo)?,
+                visit(*right, nodes, memo)?,
+                false,
+            ),
+            ExpressionNode::Subtract { left, right } => combine_affine(
+                visit(*left, nodes, memo)?,
+                visit(*right, nodes, memo)?,
+                true,
+            ),
+            _ => return Err(SymbolicError::Invariant(SymbolicInvariant::OutputMismatch)),
+        };
+        memo.insert(expression, form.clone());
+        Ok(form)
+    }
+    visit(expression, nodes, &mut BTreeMap::new())
+}
+
+fn combine_affine(left: AffineForm, right: AffineForm, subtract: bool) -> AffineForm {
+    let mut coefficients = left.coefficients;
+    for (index, value) in right.coefficients {
+        let current = coefficients.get(&index).copied().unwrap_or_default();
+        let next = if subtract {
+            current.wrapping_sub(value)
+        } else {
+            current.wrapping_add(value)
+        };
+        if next == 0 {
+            coefficients.remove(&index);
+        } else {
+            coefficients.insert(index, next);
+        }
+    }
+    AffineForm {
+        coefficients,
+        constant: if subtract {
+            left.constant.wrapping_sub(right.constant)
+        } else {
+            left.constant.wrapping_add(right.constant)
+        },
+    }
+}
+
+fn affine_delta(before: &AffineForm, after: &AffineForm) -> Option<i16> {
+    (before.coefficients == after.coefficients)
+        .then_some(after.constant.wrapping_sub(before.constant))
+        .map(|value| match value {
+            0 => 0,
+            1 => 1,
+            u8::MAX => -1,
+            _ => i16::from(value),
+        })
+}
+
+fn condition_is_zero_test(
+    condition: BoolExpr,
+    expressions: &BTreeSet<ByteExpr>,
+    nodes: &[ExpressionNode],
+) -> bool {
+    let Some(node) = nodes.get(condition.index() as usize) else {
+        return false;
+    };
+    match node {
+        ExpressionNode::Equal { left, right } => {
+            expressions.contains(left)
+                && nodes.get(right.index() as usize)
+                    == Some(&ExpressionNode::ByteConstant { value: 0 })
+                || expressions.contains(right)
+                    && nodes.get(left.index() as usize)
+                        == Some(&ExpressionNode::ByteConstant { value: 0 })
+        }
+        ExpressionNode::Not { value } => {
+            let Some(ExpressionNode::Equal { left, right }) = nodes.get(value.index() as usize)
+            else {
+                return false;
+            };
+            expressions.contains(left)
+                && nodes.get(right.index() as usize)
+                    == Some(&ExpressionNode::ByteConstant { value: 0 })
+                || expressions.contains(right)
+                    && nodes.get(left.index() as usize)
+                        == Some(&ExpressionNode::ByteConstant { value: 0 })
+        }
+        _ => false,
+    }
 }
 
 fn initial_code_terms(

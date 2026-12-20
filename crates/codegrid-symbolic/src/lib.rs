@@ -8,11 +8,12 @@ mod execute;
 mod expression;
 
 pub use execute::{
-    execute_path, validate_supported, CellVisit, CodeChange, PathTermination, SymbolicError,
-    SymbolicInvariant, SymbolicOptions, SymbolicOutput, SymbolicPath, SymbolicResourceLimit,
-    SymbolicStep,
+    execute_path, execute_path_with_options, replay_trace_range, validate_supported,
+    AffineLoopSummary, CellVisit, CodeChange, EvaluatedSymbolicPath, PathTermination,
+    RegisterDelta, SymbolicError, SymbolicExecutionOptions, SymbolicInvariant, SymbolicOptions,
+    SymbolicOutput, SymbolicPath, SymbolicResourceLimit, SymbolicStep,
 };
-pub use expression::{ArrayExpr, BoolExpr, ByteExpr, ExpressionNode};
+pub use expression::{ArrayExpr, BoolExpr, ByteExpr, ExpressionEvaluationError, ExpressionNode};
 
 #[cfg(test)]
 mod tests;

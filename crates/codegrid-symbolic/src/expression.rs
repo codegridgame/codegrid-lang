@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::sync::Arc;
 
 use crate::SymbolicError;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ByteExpr(u32);
+pub struct ByteExpr(pub(crate) u32);
 
 impl ByteExpr {
     pub const fn index(self) -> u32 {
@@ -12,7 +15,7 @@ impl ByteExpr {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct BoolExpr(u32);
+pub struct BoolExpr(pub(crate) u32);
 
 impl BoolExpr {
     pub const fn index(self) -> u32 {
@@ -21,13 +24,38 @@ impl BoolExpr {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ArrayExpr(u32);
+pub struct ArrayExpr(pub(crate) u32);
 
 impl ArrayExpr {
     pub const fn index(self) -> u32 {
         self.0
     }
 }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExpressionEvaluationError {
+    MissingInput(u32),
+    InvalidReference(u32),
+    TypeMismatch(u32),
+    InvalidSummary,
+    StepCountOverflow,
+}
+
+impl fmt::Display for ExpressionEvaluationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingInput(index) => write!(formatter, "missing symbolic input {index}"),
+            Self::InvalidReference(index) => {
+                write!(formatter, "invalid expression reference {index}")
+            }
+            Self::TypeMismatch(index) => write!(formatter, "expression {index} has the wrong type"),
+            Self::InvalidSummary => formatter.write_str("invalid symbolic loop summary"),
+            Self::StepCountOverflow => formatter.write_str("symbolic step count overflow"),
+        }
+    }
+}
+
+impl Error for ExpressionEvaluationError {}
 
 /// One node in a post-order, solver-neutral expression arena.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -113,6 +141,166 @@ pub(crate) struct ExpressionArena {
     bool_constants: [Option<BoolExpr>; 2],
     array_constants: BTreeMap<u8, ArrayExpr>,
     inputs: BTreeMap<u32, ByteExpr>,
+}
+
+#[derive(Clone)]
+enum EvaluatedNode {
+    Byte(u8),
+    Bool(bool),
+    Array(Arc<[u8; 256]>),
+}
+
+pub(crate) fn evaluate_byte(
+    nodes: &[ExpressionNode],
+    expression: ByteExpr,
+    inputs: &[u8],
+) -> Result<u8, ExpressionEvaluationError> {
+    let values = evaluate_all(nodes, inputs)?;
+    byte_value(&values, expression)
+}
+
+pub(crate) fn evaluate_bool(
+    nodes: &[ExpressionNode],
+    expression: BoolExpr,
+    inputs: &[u8],
+) -> Result<bool, ExpressionEvaluationError> {
+    let values = evaluate_all(nodes, inputs)?;
+    bool_value(&values, expression)
+}
+
+fn evaluate_all(
+    nodes: &[ExpressionNode],
+    inputs: &[u8],
+) -> Result<Vec<EvaluatedNode>, ExpressionEvaluationError> {
+    let mut values = Vec::with_capacity(nodes.len());
+    for (index, node) in nodes.iter().enumerate() {
+        let byte = |expression: ByteExpr| byte_value(&values, expression);
+        let boolean = |expression: BoolExpr| bool_value(&values, expression);
+        let value = match node {
+            ExpressionNode::Input { index: input } => EvaluatedNode::Byte(
+                *inputs
+                    .get(*input as usize)
+                    .ok_or(ExpressionEvaluationError::MissingInput(*input))?,
+            ),
+            ExpressionNode::ByteConstant { value } => EvaluatedNode::Byte(*value),
+            ExpressionNode::BoolConstant { value } => EvaluatedNode::Bool(*value),
+            ExpressionNode::Add { left, right } => {
+                EvaluatedNode::Byte(byte(*left)?.wrapping_add(byte(*right)?))
+            }
+            ExpressionNode::Subtract { left, right } => {
+                EvaluatedNode::Byte(byte(*left)?.wrapping_sub(byte(*right)?))
+            }
+            ExpressionNode::Nand { left, right } => {
+                EvaluatedNode::Byte(!(byte(*left)? & byte(*right)?))
+            }
+            ExpressionNode::ShiftLeft { value, amount } => {
+                let amount = byte(*amount)?;
+                EvaluatedNode::Byte(if amount >= 8 {
+                    0
+                } else {
+                    byte(*value)? << amount
+                })
+            }
+            ExpressionNode::LogicalShiftRight { value, amount } => {
+                let amount = byte(*amount)?;
+                EvaluatedNode::Byte(if amount >= 8 {
+                    0
+                } else {
+                    byte(*value)? >> amount
+                })
+            }
+            ExpressionNode::Equal { left, right } => {
+                EvaluatedNode::Bool(byte(*left)? == byte(*right)?)
+            }
+            ExpressionNode::UnsignedLessThan { left, right } => {
+                EvaluatedNode::Bool(byte(*left)? < byte(*right)?)
+            }
+            ExpressionNode::UnsignedGreaterThan { left, right } => {
+                EvaluatedNode::Bool(byte(*left)? > byte(*right)?)
+            }
+            ExpressionNode::BitSet { value, bit } => {
+                EvaluatedNode::Bool(byte(*value)? & (1u8 << bit) != 0)
+            }
+            ExpressionNode::Not { value } => EvaluatedNode::Bool(!boolean(*value)?),
+            ExpressionNode::And { values: items } => {
+                EvaluatedNode::Bool(items.iter().try_fold(true, |all, value| {
+                    Ok::<_, ExpressionEvaluationError>(all && boolean(*value)?)
+                })?)
+            }
+            ExpressionNode::Or { values: items } => {
+                EvaluatedNode::Bool(items.iter().try_fold(false, |any, value| {
+                    Ok::<_, ExpressionEvaluationError>(any || boolean(*value)?)
+                })?)
+            }
+            ExpressionNode::IfThenElse {
+                condition,
+                then_value,
+                else_value,
+            } => EvaluatedNode::Byte(if boolean(*condition)? {
+                byte(*then_value)?
+            } else {
+                byte(*else_value)?
+            }),
+            ExpressionNode::ArrayConstant { default_value } => {
+                EvaluatedNode::Array(Arc::new([*default_value; 256]))
+            }
+            ExpressionNode::ArrayStore {
+                array,
+                address,
+                value,
+            } => {
+                let EvaluatedNode::Array(previous) = values
+                    .get(array.index() as usize)
+                    .ok_or(ExpressionEvaluationError::InvalidReference(array.index()))?
+                else {
+                    return Err(ExpressionEvaluationError::TypeMismatch(array.index()));
+                };
+                let mut updated = Arc::clone(previous);
+                Arc::make_mut(&mut updated)[usize::from(byte(*address)?)] = byte(*value)?;
+                EvaluatedNode::Array(updated)
+            }
+            ExpressionNode::ArraySelect { array, address } => {
+                let EvaluatedNode::Array(values) = values
+                    .get(array.index() as usize)
+                    .ok_or(ExpressionEvaluationError::InvalidReference(array.index()))?
+                else {
+                    return Err(ExpressionEvaluationError::TypeMismatch(array.index()));
+                };
+                EvaluatedNode::Byte(values[usize::from(byte(*address)?)])
+            }
+        };
+        values.push(value);
+        if index > u32::MAX as usize {
+            return Err(ExpressionEvaluationError::InvalidReference(u32::MAX));
+        }
+    }
+    Ok(values)
+}
+
+fn byte_value(
+    values: &[EvaluatedNode],
+    expression: ByteExpr,
+) -> Result<u8, ExpressionEvaluationError> {
+    match values.get(expression.index() as usize) {
+        Some(EvaluatedNode::Byte(value)) => Ok(*value),
+        Some(_) => Err(ExpressionEvaluationError::TypeMismatch(expression.index())),
+        None => Err(ExpressionEvaluationError::InvalidReference(
+            expression.index(),
+        )),
+    }
+}
+
+fn bool_value(
+    values: &[EvaluatedNode],
+    expression: BoolExpr,
+) -> Result<bool, ExpressionEvaluationError> {
+    match values.get(expression.index() as usize) {
+        Some(EvaluatedNode::Bool(value)) => Ok(*value),
+        Some(_) => Err(ExpressionEvaluationError::TypeMismatch(expression.index())),
+        None => Err(ExpressionEvaluationError::InvalidReference(
+            expression.index(),
+        )),
+    }
 }
 
 impl ExpressionArena {
